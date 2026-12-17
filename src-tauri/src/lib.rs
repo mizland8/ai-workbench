@@ -7,6 +7,7 @@ mod local_models;
 mod sessions;
 mod terminals;
 mod tools;
+mod agy_usage;
 mod usage;
 mod subscriptions;
 

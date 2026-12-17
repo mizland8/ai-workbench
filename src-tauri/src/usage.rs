@@ -1,7 +1,7 @@
 //! How much each AI CLI has been used lately, read from the records each one keeps on disk.
 //!
 //! Claude Code and Codex save token counts with every reply; OpenCode keeps totals per session in
-//! its database. Antigravity CLI keeps none on disk. Live subscription limits come from `subscriptions`.
+//! its database. Antigravity CLI's are read from its conversation files. Live subscription limits come from `subscriptions`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::agy_usage;
 use crate::env;
 use crate::subscriptions;
 use crate::tools::{self, Tool};
@@ -373,10 +374,15 @@ pub fn report(tool_paths: &HashMap<String, String>, refresh_limits: bool) -> Usa
         apply_subscription(&mut usage, subscriptions::codex(codex_path.as_deref(), refresh_limits));
         usage
     });
-    // Antigravity CLI only shows its usage inside a chat (`/usage`), so there is nothing to read.
-    let agy = thread::spawn(|| ToolUsage { id: Tool::Agy, buckets: Vec::new(), limits: Vec::new(), plan: None,
-        problem: Some("Antigravity CLI doesn't save usage on this computer. Type /usage in a chat to see it.".into()),
-        limits_updated_at: None, limits_problem: None });
+    let agy_path = tool_paths.get("agy").cloned();
+    let agy = thread::spawn(move || {
+        let replies = agy_usage::replies(&agy_usage::dir(), since, since_ms);
+        let events = replies.into_iter().map(|r| Event { at: r.at, key: Some(r.key),
+            amount: Amount { tokens: r.input + r.output + r.cached, input: r.input, output: r.output, cached: r.cached, replies: 1, cost: 0.0 } });
+        let mut usage = ToolUsage { id: Tool::Agy, buckets: into_buckets(events, since_ms), limits: Vec::new(), plan: None, problem: None, limits_updated_at: None, limits_problem: None };
+        apply_subscription(&mut usage, subscriptions::agy(agy_path.as_deref(), refresh_limits));
+        usage
+    });
     let opencode = thread::spawn(move || {
         let mut usage = ToolUsage { id: Tool::Opencode, buckets: Vec::new(), limits: Vec::new(), plan: None, problem: None, limits_updated_at: None, limits_problem: None };
         match tools::resolve(Tool::Opencode, opencode_path.as_deref()) {

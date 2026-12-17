@@ -1,5 +1,6 @@
 //! Account allowances, independent of local token history. Credentials stay in this process.
-//! Codex owns its authentication through app-server; Claude uses its existing CLI login.
+//! Codex owns its authentication through app-server; Claude uses its existing CLI login; Antigravity
+//! CLI reports its own quotas through `agy usage`.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -57,6 +58,7 @@ impl Failure {
 
 static CLAUDE: Mutex<Option<Cached>> = Mutex::new(None);
 static CODEX: Mutex<Option<Cached>> = Mutex::new(None);
+static AGY: Mutex<Option<Cached>> = Mutex::new(None);
 
 /// Serialize probes per provider. A manual refresh respects server backoff and a one-minute
 /// minimum; reopening the panel never starts a burst of requests. A changed login drops the cache.
@@ -365,6 +367,64 @@ pub fn codex(custom: Option<&str>, force: bool) -> Snapshot {
     })
 }
 
+/// Antigravity CLI's quotas, from `agy usage --json`. The CLI uses its own sign-in, so nothing
+/// about the account passes through here.
+pub fn agy(custom: Option<&str>, force: bool) -> Snapshot {
+    let root = crate::agy_usage::dir();
+    let program = tools::resolve(Tool::Agy, custom);
+    // The saved sign-in changes when the account does, which drops what was cached for the old one.
+    let key = format!(
+        "{}:{}:{}",
+        root.display(),
+        program.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        fingerprint(&fs::read(root.join("antigravity-oauth-token")).unwrap_or_default())
+    );
+    cached(&AGY, key, force, Duration::from_secs(300), || {
+        let program = program.map_err(|_| Failure::auth("Install Antigravity CLI from AI tools to see its limits."))?;
+        let out = env::run_captured(env::probe_command(&program, &["usage", "--json"]), Duration::from_secs(45))
+            .ok_or_else(|| Failure::unavailable("Antigravity CLI didn't respond. Local token totals are still available."))?;
+        let text = out.text();
+        if text.to_lowercase().contains("sign in") {
+            return Err(Failure::auth("Sign in to Antigravity CLI from AI tools to see its limits."));
+        }
+        let limits = serde_json::from_slice::<Value>(&out.stdout).map(|response| agy_limits(&response)).unwrap_or_default();
+        if limits.is_empty() {
+            return Err(Failure::unavailable("Antigravity CLI didn't return its limits. Local token totals are still available."));
+        }
+        Ok(Snapshot { limits, plan: None, updated_at: Some(now_ms()), problem: None })
+    })
+}
+
+/// Each model group has a weekly and a five-hour limit, reported as what's left. A limit that
+/// "does not currently apply" (the five-hour one, once the weekly one is used up) is left out.
+fn agy_limits(response: &Value) -> Vec<Limit> {
+    let groups = response["command"]["data"]["groups"].as_array().cloned().unwrap_or_default();
+    groups
+        .iter()
+        .flat_map(|group| {
+            let name = group["name"].as_str().unwrap_or("").trim();
+            let name = name.strip_suffix(" models").or_else(|| name.strip_suffix(" Models")).unwrap_or(name).to_string();
+            group["buckets"].as_array().cloned().unwrap_or_default().into_iter().filter_map(move |bucket| {
+                if bucket["disabled"].as_bool() == Some(true) {
+                    return None;
+                }
+                let remaining = bucket["remaining_fraction"].as_f64().filter(|r| r.is_finite())?;
+                let window = match bucket["window"].as_str().unwrap_or("") {
+                    "weekly" => "weekly".to_string(),
+                    "5h" => "5-hour".to_string(),
+                    other if !other.is_empty() => other.to_string(),
+                    _ => "allowance".to_string(),
+                };
+                Some(Limit {
+                    label: if name.is_empty() { window } else { format!("{name} · {window}") },
+                    used_percent: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0),
+                    resets_at: bucket["reset_time"].as_str().and_then(parse_iso_ms),
+                })
+            })
+        })
+        .collect()
+}
+
 fn codex_limits(response: &Value) -> (Vec<Limit>, Option<String>) {
     let single = &response["rateLimits"];
     let buckets: Vec<&Value> = match response["rateLimitsByLimitId"]
@@ -581,6 +641,38 @@ mod tests {
             &json!({"rateLimits": {"primary": {"usedPercent": 0, "windowDurationMins": 300}}}),
         );
         assert_eq!(legacy.len(), 1);
+    }
+
+    #[test]
+    fn agy_usage_becomes_allowances_for_each_model_group() {
+        let response = json!({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.25, "reset_time": "2026-12-20T00:11:20Z"},
+                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 1, "reset_time": "2026-12-17T18:36:55Z"}]},
+            {"name": "Claude and GPT models", "buckets": [
+                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0, "reset_time": "2026-12-19T15:59:04Z"},
+                {"id": "3p-5h", "window": "5h", "disabled": true, "remaining_fraction": 1}]}]}}});
+        let limits = agy_limits(&response);
+        let summary: Vec<_> = limits.iter().map(|l| (l.label.as_str(), l.used_percent)).collect();
+        assert_eq!(summary, [("Gemini · weekly", 75.0), ("Gemini · 5-hour", 0.0), ("Claude and GPT · weekly", 100.0)],
+            "usage is what's left subtracted from a whole, and a limit that doesn't apply is left out");
+        assert_eq!(limits[0].resets_at, parse_iso_ms("2026-12-20T00:11:20Z"));
+        assert!(agy_limits(&json!({"status": "SUCCESS"})).is_empty());
+        assert!(agy_limits(&json!({"command": {"data": {"groups": [{"name": "X", "buckets": [{"window": "weekly", "remaining_fraction": "n/a"}]}]}}})).is_empty());
+        let over = agy_limits(&json!({"command": {"data": {"groups": [{"buckets": [{"window": "weekly", "remaining_fraction": -0.2}]}]}}}));
+        assert_eq!((over[0].label.as_str(), over[0].used_percent), ("weekly", 100.0), "no group name, and use can't pass 100%");
+    }
+
+    /// Asks the installed Antigravity CLI for its limits. Run with `cargo test -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "runs `agy usage` on this machine"]
+    fn reads_this_computers_agy_limits() {
+        let snapshot = agy(None, true);
+        for limit in &snapshot.limits {
+            println!("{} · {:.0}% used · resets {:?}", limit.label, limit.used_percent, limit.resets_at);
+        }
+        println!("problem: {:?}", snapshot.problem);
+        assert!(snapshot.problem.is_none() && !snapshot.limits.is_empty());
     }
 
     #[test]

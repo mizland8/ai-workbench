@@ -1,6 +1,6 @@
 [package]
 name = "ai-workbench"
-version = "0.2.24"
+version = "0.2.25"
 description = "Run AI coding agents side by side in your project folders"
 authors = ["AI Workbench contributors"]
 license = "MIT"
@@ -31,6 +31,7 @@ tauri-plugin-updater = "2.13.1"
 tauri-plugin-process = "2.4.0"
 if-addrs = "0.15"
 base64 = "0.22"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

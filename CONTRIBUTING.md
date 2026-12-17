@@ -78,7 +78,7 @@ The automatic tests can't open the app, so new releases need a quick check by ha
 6. **Files:** drop a file onto a chat, and use "+ file". The path is inserted.
 7. **Panes:** drag a pane's header onto another pane, and the two swap.
 8. **Terminal chat:** it opens PowerShell on Windows, or your login shell on macOS.
-9. **Usage:** open AI usage, verify Claude and Codex session/weekly allowances and local reset dates against their CLI displays, then refresh and pin the panel. On macOS, check Claude credentials stored in Keychain. Sign out or switch accounts and confirm old allowances disappear. Antigravity CLI (agy) shows no local usage; its subscription quotas are not connected.
+9. **Usage:** open AI usage, verify Claude and Codex session/weekly allowances and local reset dates against their CLI displays, then refresh and pin the panel. On macOS, check Claude credentials stored in Keychain. Sign out or switch accounts and confirm old allowances disappear. For Antigravity CLI (agy), compare its allowances with `agy usage` and its token totals after a chat.
 10. **Quit:** close the app, then check Task Manager or Activity Monitor. No `claude`, `codex`, `agy`, `opencode`, or `node` processes from it are left.
 
 Windows is the likeliest to break, because npm installs CLIs there as `.cmd` launchers that run through `cmd.exe`, and installers run through PowerShell. When something fails, include the error shown in the pane in the issue.
